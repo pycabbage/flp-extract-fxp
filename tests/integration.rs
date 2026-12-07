@@ -1815,3 +1815,285 @@ fn globwalk_serum_presets(dir: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Synthetic FL Studio VST2 Fruity Wrapper end-to-end tests
+// ---------------------------------------------------------------------------
+
+/// Build a synthetic FL Studio 21 VST2 Serum `PluginParams` payload (ver 10,
+/// `cid 50 = 4`, `cid 51 = "XsfX"`, `cid 57 = 2400`, optional `cid 52`, and
+/// the 21-byte `-9` Fruity Wrapper VST2 header in `cid 53`).
+fn synthetic_vst2_plugin_params(chunk: Vec<u8>, include_cid52: bool) -> Vec<u8> {
+    let cid1: [u8; 20] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let cid2: [u8; 25] = [
+        0, 0xA0, 0, 0, 0, 0x19, 0, 0, 0, 0x88, 0x7D, 0x20, 0x24, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let c30: [u8; 16] = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let c32: [u8; 12] = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    let c50: [u8; 16] = [0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let c51: [u8; 4] = [0x58, 0x73, 0x66, 0x58];
+    let c57: [u8; 4] = 2400u32.to_le_bytes();
+    let s1_uid: [u8; 16] = [
+        0x58, 0x54, 0x53, 0x56, 0x73, 0x66, 0x73, 0x58, 0x65, 0x72, 0x75, 0x6D, 0, 0, 0, 0,
+    ];
+
+    let mut wrapper = Vec::with_capacity(21 + chunk.len());
+    wrapper.extend_from_slice(&(-9i32).to_le_bytes());
+    wrapper.push(0x0d);
+    wrapper.extend_from_slice(&(-2i32).to_le_bytes());
+    wrapper.extend_from_slice(&(chunk.len() as u64).to_le_bytes());
+    wrapper.extend_from_slice(&0u32.to_le_bytes());
+    wrapper.extend_from_slice(&chunk);
+
+    let mut p = Vec::new();
+    p.extend_from_slice(&10u32.to_le_bytes());
+    p.extend_from_slice(&top_rec(1, &cid1));
+    p.extend_from_slice(&top_rec(2, &cid2));
+    p.extend_from_slice(&top_rec(30, &c30));
+    p.extend_from_slice(&top_rec(32, &c32));
+    p.extend_from_slice(&top_rec(50, &c50));
+    p.extend_from_slice(&top_rec(51, &c51));
+    p.extend_from_slice(&top_rec(57, &c57));
+    if include_cid52 {
+        p.extend_from_slice(&top_rec(52, &s1_uid));
+    }
+    p.extend_from_slice(&top_rec(54, b"Serum"));
+    p.extend_from_slice(&top_rec(55, b"/Library/Audio/Plug-Ins/VST/Serum.vst"));
+    p.extend_from_slice(&top_rec(56, b"Xfer Records"));
+    p.extend_from_slice(&top_rec(53, &wrapper));
+    p
+}
+
+/// Minimal FLP containing two VST2 Serum instances (one without `cid 52`, one
+/// with `cid 52` and a distinct embedded wavetable so neither dedupes).
+fn synthetic_vst2_flp() -> Vec<u8> {
+    let events: Vec<(u8, Vec<u8>)> = vec![
+        (64, vec![7, 0]),
+        (
+            203,
+            "Serum VST2 A"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        ),
+        (
+            213,
+            synthetic_vst2_plugin_params(synthetic_serum1_chunk_with(1), false),
+        ),
+        (64, vec![8, 0]),
+        (
+            203,
+            "Serum VST2 B"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        ),
+        (
+            213,
+            synthetic_vst2_plugin_params(synthetic_serum1_chunk_with(2), true),
+        ),
+    ];
+    let mut dt = Vec::new();
+    for (id, data) in events {
+        dt.push(id);
+        if id >= 192 {
+            dt.extend_from_slice(&flp_varint(data.len()));
+        }
+        dt.extend_from_slice(&data);
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"FLhd");
+    out.extend_from_slice(&6u32.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0x46, 0, 0x60, 0]);
+    out.extend_from_slice(b"FLdt");
+    out.extend_from_slice(&(dt.len() as u32).to_le_bytes());
+    out.extend_from_slice(&dt);
+    out
+}
+
+#[test]
+fn vst2_flp_end_to_end_list_extract_validate_convert_patch() {
+    let dir = temp_dir("vst2_e2e");
+    let flp_path = dir.join("project_vst2.flp");
+    let out_fxp_dir = dir.join("fxp");
+    let conv_path = dir.join("converted.flp");
+    let patched_path = dir.join("patched.flp");
+    std::fs::write(&flp_path, synthetic_vst2_flp()).unwrap();
+
+    // 1. list --json reports both VST2 instances with source FlVst2Wrapper.
+    let list_out = Command::new(BIN)
+        .args(["list", "--json"])
+        .arg(&flp_path)
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "list failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["presetCount"], 2);
+    let presets = list_json["inputs"][0]["presets"].as_array().unwrap();
+    assert_eq!(presets.len(), 2);
+    assert_eq!(presets[0]["source"], "FlVst2Wrapper");
+    assert_eq!(presets[1]["source"], "FlVst2Wrapper");
+    assert!(
+        list_json["inputs"][0]["failed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. extract --json writes both .fxp files and validate passes on both.
+    let ext_out = Command::new(BIN)
+        .args(["extract", "--json", "--out"])
+        .arg(&out_fxp_dir)
+        .arg(&flp_path)
+        .output()
+        .unwrap();
+    assert!(
+        ext_out.status.success(),
+        "extract failed: {}",
+        String::from_utf8_lossy(&ext_out.stderr)
+    );
+    let ext_json: Value = serde_json::from_slice(&ext_out.stdout).unwrap();
+    assert_eq!(ext_json["extractedCount"], 2);
+    let entries = ext_json["inputs"][0]["entries"].as_array().unwrap();
+    for entry in entries {
+        assert_eq!(entry["source"], "FlVst2Wrapper");
+        assert_eq!(entry["status"], "written");
+        let fxp_file = entry["path"].as_str().unwrap();
+        let val = Command::new(BIN)
+            .args(["validate", "--json", fxp_file])
+            .output()
+            .unwrap();
+        assert!(
+            val.status.success(),
+            "validate failed on {fxp_file}: {}",
+            String::from_utf8_lossy(&val.stderr)
+        );
+        let val_json: Value = serde_json::from_slice(&val.stdout).unwrap();
+        assert_eq!(val_json["inputs"][0]["valid"], true);
+    }
+
+    // 3. convert --json rewrites both VST2 instances to VST3 Serum2;
+    //    re-listing the converted FLP shows 0 Serum and 2 Serum2 instances.
+    let conv_out = Command::new(BIN)
+        .args(["convert", "--json", "--out"])
+        .arg(&conv_path)
+        .arg(&flp_path)
+        .output()
+        .unwrap();
+    assert!(
+        conv_out.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv_out.stderr)
+    );
+    let conv_json: Value = serde_json::from_slice(&conv_out.stdout).unwrap();
+    assert_eq!(conv_json["convertedCount"], 2);
+
+    let relist_out = Command::new(BIN)
+        .args(["list", "--json"])
+        .arg(&conv_path)
+        .output()
+        .unwrap();
+    assert!(relist_out.status.success());
+    let relist_json: Value = serde_json::from_slice(&relist_out.stdout).unwrap();
+    assert_eq!(relist_json["presetCount"], 0);
+    assert_eq!(relist_json["inputs"][0]["serum2Skipped"], 2);
+
+    // 4. patch --json updates metadata in both VST2 instances without breaking
+    //    re-scanning.
+    let patch_out = Command::new(BIN)
+        .args(["patch", "--json", "--name", "Renamed VST2", "--out"])
+        .arg(&patched_path)
+        .arg(&flp_path)
+        .output()
+        .unwrap();
+    assert!(
+        patch_out.status.success(),
+        "patch failed: {}",
+        String::from_utf8_lossy(&patch_out.stderr)
+    );
+    let patch_json: Value = serde_json::from_slice(&patch_out.stdout).unwrap();
+    assert_eq!(patch_json["patched"], 2);
+    assert!(patch_json["warnings"].as_array().unwrap().is_empty());
+
+    let patched_list = Command::new(BIN)
+        .args(["list", "--json"])
+        .arg(&patched_path)
+        .output()
+        .unwrap();
+    assert!(patched_list.status.success());
+    let patched_json: Value = serde_json::from_slice(&patched_list.stdout).unwrap();
+    assert_eq!(patched_json["presetCount"], 2);
+    for p in patched_json["inputs"][0]["presets"].as_array().unwrap() {
+        assert_eq!(p["presetName"], "Renamed VST2");
+        assert_eq!(p["source"], "FlVst2Wrapper");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn convert_broken_state_reports_real_error_without_double_prefix() {
+    let dir = temp_dir("convert_broken_err");
+    let flp_path = dir.join("broken.flp");
+    // Construct a Serum PluginParams with an unrecognized cid-53 layout.
+    let mut bad_payload = Vec::new();
+    bad_payload.extend_from_slice(&10u32.to_le_bytes());
+    bad_payload.extend_from_slice(&top_rec(1, &[0u8; 20]));
+    bad_payload.extend_from_slice(&top_rec(2, &[0u8; 25]));
+    bad_payload.extend_from_slice(&top_rec(30, &[0u8; 16]));
+    bad_payload.extend_from_slice(&top_rec(32, &[0u8; 12]));
+    bad_payload.extend_from_slice(&top_rec(
+        50,
+        &[4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ));
+    bad_payload.extend_from_slice(&top_rec(54, b"Serum"));
+    bad_payload.extend_from_slice(&top_rec(55, b"/Library/Audio/Plug-Ins/VST/Serum.vst"));
+    bad_payload.extend_from_slice(&top_rec(56, b"Xfer Records"));
+    bad_payload.extend_from_slice(&top_rec(53, b"not a known wrapper state"));
+
+    let mut dt = Vec::new();
+    dt.extend_from_slice(&[64, 0, 0]);
+    let ch_name: Vec<u8> = "Lead"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    dt.push(203);
+    dt.extend_from_slice(&flp_varint(ch_name.len()));
+    dt.extend_from_slice(&ch_name);
+    dt.push(213);
+    dt.extend_from_slice(&flp_varint(bad_payload.len()));
+    dt.extend_from_slice(&bad_payload);
+
+    let mut flp = Vec::new();
+    flp.extend_from_slice(b"FLhd");
+    flp.extend_from_slice(&6u32.to_le_bytes());
+    flp.extend_from_slice(&[0, 0, 0x46, 0, 0x60, 0]);
+    flp.extend_from_slice(b"FLdt");
+    flp.extend_from_slice(&(dt.len() as u32).to_le_bytes());
+    flp.extend_from_slice(&dt);
+    std::fs::write(&flp_path, &flp).unwrap();
+
+    let out = Command::new(BIN)
+        .args(["convert", "--dry-run", "--json"])
+        .arg(&flp_path)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let err = json["error"].as_str().unwrap();
+    assert_eq!(
+        err,
+        "instance 1 on channel 'Lead': unrecognized plugin state layout"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

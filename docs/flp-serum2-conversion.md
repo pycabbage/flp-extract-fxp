@@ -54,7 +54,7 @@ Total event payload 16,542 bytes.
 | 2   | runtime record | 25     | see §2.4                                                       |
 | 30  | ?              | 16     | `00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00`              |
 | 32  | ?              | 12     | `00 00 00 00 01 00 00 00 00 00 00 00`                          |
-| 50  | ?              | 16     | `08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00`              |
+| 50  | plugin type    | 16     | `08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00` (§2.7: VST3 synth) |
 | 52  | plugin UID     | 16     | `58 54 53 56 73 66 73 58 65 72 75 6D 00 00 00 00` (= ASCII `XTSVsfsXerum`) |
 | 54  | name           | 5      | `53 65 72 75 6D` = `Serum`                                     |
 | 55  | filename       | 39     | `/Library/Audio/Plug-Ins/VST3/Serum.vst3`                      |
@@ -71,7 +71,7 @@ Total event payload 47,990 bytes.
 | 2   | runtime record | 25     | see §2.4                                                       |
 | 30  | ?              | 16     | identical to Serum                                           |
 | 32  | ?              | 12     | identical to Serum                                           |
-| 50  | ?              | 16     | identical to Serum                                           |
+| 50  | plugin type    | 16     | identical to Serum VST3 (`08 00 00 00 ...`, §2.7)              |
 | 52  | plugin UID     | 16     | `58 45 53 56 73 66 73 50 65 72 75 6D 20 32 00 00` (= ASCII `XESVsfsPerum 2`) |
 | 54  | name           | 6      | `53 65 72 75 6D 32` = `Serum2`                                 |
 | 55  | filename       | 40     | `/Library/Audio/Plug-Ins/VST3/Serum2.vst3`                     |
@@ -144,6 +144,37 @@ plugin slot to the plugin — note it is **not** inside the cid-53 wrapper (see
 §3.1: FL's wrapper cid-1 record is *not* the class id, despite what the
 comments in `src/serum.rs` imply). It must be swapped when converting S1→S2.
 
+### 2.7 Top-level cid 50 (plugin type) and VST2-specific records (cid 51 / cid 57)
+
+Calibrated across 126 wrapped plugin instances in a real FL Studio 21.0.3
+project (`PluginParams` version 10; 36 VST2 + 89 VST3 + 1 AU), the first
+`u32 LE` of `cid 50` (16 bytes, remaining 12 bytes zero) encodes FL's plugin
+format/category:
+
+| `cid 50` `u32@0` | Plugin type    | Observed count | Extra top-level records                     |
+|------------------|----------------|----------------|---------------------------------------------|
+| `0`              | VST2 effect    | 22 / 22        | `cid 31`, `cid 51`, `cid 57` (`cid 52` opt) |
+| `4`              | VST2 synth     | 14 / 14        | `cid 51`, `cid 57` (`cid 52` optional)      |
+| `7`              | VST3 effect    | 80 / 80        | `cid 31`, `cid 52` (no `cid 51`/`57`)       |
+| `8`              | VST3 synth     | 9 / 9          | `cid 52` (no `cid 51`/`57`)                 |
+| `9`              | AU effect      | 1 / 1          | `cid 31`, `cid 51`, `cid 52`                |
+
+VST2-specific top-level records (observed in order `1, 2, 30, [31], 32, 50,
+51, 57, [52], 54, 55, 56, 53`):
+- **`cid 51`** (4 B): VST2 unique FourCC in little-endian (`58 73 66 58` =
+  `'XfsX'` for Serum).
+- **`cid 57`** (4 B): VST2 SDK version (`60 09 00 00` = `2400` = VST 2.4).
+- **`cid 52`** (16 B): optional on VST2 instances (present on some VST2 Serum
+  slots as `XTSVsfsXerum`, absent on others).
+
+When converting a VST2 Serum instance to VST3 Serum2, `cid 50`'s `u32@0` must
+be upgraded from `4` to `8`, `cid 51` and `cid 57` must be omitted, `cid 52`
+is written unconditionally as `SERUM2_UID`, and macOS `/Plug-Ins/VST/` paths
+in `cid 55` map to `/Plug-Ins/VST3/Serum2.vst3`. FL 21's VST3 synths use the
+exact same top-level record set and `cid 53` wrapper layout as FL 24 (only the
+leading `PluginParams` version u32 is `10` instead of `12`, which is kept
+verbatim).
+
 ## 3. cid 53 — FL's VST3 wrapper state
 
 Layout: `u32 LE prologue` then records `[u32 LE cid][u64 LE size][data]`
@@ -214,6 +245,34 @@ Layout: `[u32 LE count][count × u32 LE param id]` (size = 4 + 4·count).
 
 So cid 4 is FL's saved-parameter id list and is plugin-version-specific: copy
 it from a genuine Serum2 state when converting (do not try to reuse S1's).
+
+### 3.5 FL's VST2 Fruity Wrapper state (alternative `cid 53` layout)
+
+When Serum is hosted as a **VST2** plugin (`cid 50 u32@0 == 4`, e.g.
+`/Library/Audio/Plug-Ins/VST/Serum.vst`), `cid 53` is **not** a nested
+`[cid][size][data]` record list. Instead, across all 36 VST2 instances
+observed in FL Studio 21.0.3 (9 Serum + 27 other VST2 plugins), `cid 53`
+starts with a fixed **21-byte Fruity Wrapper VST2 header**:
+
+```
+0x00  i32 LE   -9 (0xFFFFFFF7: F7 FF FF FF)  Fruity Wrapper VST2 state marker
+0x04  u8       flags                         bit 3 (0x08) = binary chunk present
+                                             (0x0c/0x0d for all 34 chunk VST2s;
+                                              0x05 for param-only OTT)
+0x05  i32 LE   -2 (0xFFFFFFFE: FE FF FF FF)  constant sentinel across all 36 samples
+0x09  u64 LE   chunk_len                     exact byte length of the VST2 chunk
+                                             (21 + chunk_len == cid53.len() for
+                                              all 34 chunk-based VST2s; 0 for OTT)
+0x11  u32 LE   program                       current program index (0, 1, 15 observed)
+0x15  ...      chunk (chunk_len bytes)       raw VST2 effGetChunk payload
+```
+
+For Serum VST2, the `chunk_len` bytes starting at offset `0x15` are the exact
+same Serum preset chunk layout as VST3 inner `cid 3` (§3.3: concatenated zlib
+streams + `u32 LE` compressed length of stream 0). Patching metadata in a VST2
+FLP replaces `&cid53[21..]` and updates the `u64 LE` `chunk_len` at `0x09..0x11`
+while keeping the rest of the 21-byte header and every other top-level record
+verbatim.
 
 ## 4. Serum2 XferJson records (inner cid 3 = processor, inner cid 2 = controller)
 
@@ -308,7 +367,7 @@ Given the S1 instance's 213 payload and a genuine Serum2 XferJson state
 doc), the deltas are:
 
 Keep (identical bytes):
-- `u32 version = 12` and records `cid 2, cid 30, cid 32, cid 50` (§2.2);
+- `u32 version` (`12` in FL 24, `10` in FL 21) and records `cid 2, cid 30, cid 32` (§2.2);
 - top-level `cid 56` (`Xfer Records`);
 - wrapper `prologue = 01 00 00 00` and inner `cid 1` (64 B, §3.2).
 
@@ -317,11 +376,12 @@ Change:
 | # | where | from | to |
 |---|-------|------|----|
 | 1 | top cid 1, byte offset 8 (u32 LE) | `0C 00 00 00` | `01 00 00 00` (real Serum2 value; semantics unknown, §2.3) |
-| 2 | top cid 52 (16 B) | `XTSVsfsXerum…` | `XESVsfsPerum 2…` (§2.6 hex) |
+| 1b | top cid 50, byte offset 0 (u32 LE) | `08 00 00 00` (VST3) or `04 00 00 00` (VST2) | `08 00 00 00` (VST3 synth, §2.7; omit VST2-only `cid 51`/`cid 57`) |
+| 2 | top cid 52 (16 B) | `XTSVsfsXerum…` (or absent on VST2) | `XESVsfsPerum 2…` (§2.6 hex) |
 | 3 | top cid 54 | `Serum` (5 B) | `Serum2` (6 B) |
-| 4 | top cid 55 | `…/Serum.vst3` (39 B) | `…/Serum2.vst3` (40 B) — match the new cid-52 plugin |
-| 5 | top cid 53, record size (u64 LE) | 16,257 | size of the new Serum2 wrapper state |
-| 6 | top cid 53 payload | S1 wrapper `[prol=1][cid1 64][cid3 zlib chunk][cid4 S1]` | `[prol=1][cid1 64][cid3 XferJson processor][cid2 XferJson controller][cid4 S2]` |
+| 4 | top cid 55 | `…/Serum.vst3` or `…/Plug-Ins/VST/Serum.vst` | `…/Serum2.vst3` (mapping macOS `/Plug-Ins/VST/` → `/Plug-Ins/VST3/`) |
+| 5 | top cid 53, record size (u64 LE) | original wrapper size | size of the new Serum2 wrapper state |
+| 6 | top cid 53 payload | S1 VST3 wrapper (`[prol=1][cid1 64][cid3][cid4]`) or VST2 wrapper (`[21-B -9 hdr][chunk]`, §3.5) | `[prol=1][cid1 64][cid3 XferJson processor][cid2 XferJson controller][cid4 S2]` |
 | 7 | inner cid 3 | zlib chunk (streams + 4-byte trailer) | XferJson processor record (§4): recompress state to one zstd frame, header = `u32 uncomp_size, u32 2`, JSON with `component=processor`, `hash = MD5(frame)`, `product=Serum2`, `productVersion`, `vendor`, `url`, `version:8.0` |
 | 8 | inner cid 2 | — (absent for S1) | insert XferJson controller record **after** cid 3 (JSON `component=controller` + `presetName/presetAuthor/presetDescription`, `hash = MD5(frame)`) |
 | 9 | inner cid 4 | S1's 2,397-entry list | Serum2's list (2,623 entries for 2.0.22) — copy from a genuine Serum2 instance, do not synthesize |

@@ -29,7 +29,7 @@ hold converted Serum2 states.
 input (plain .flp, or zipped loop package → unpacked in memory       src/zip.rs,
   one document per *.flp member                        core::flp_inputs)
   → locate event 213 (PluginParams) payloads          src/flp.rs, src/flpconv.rs
-  → inner cid-3 chunk = Serum chunk                 (zlib streams + u32 LE trailer)
+  → VST3 inner cid-3 or VST2 21-B wrapper = chunk    (zlib streams + u32 LE trailer)
   → s1state::parse_preset → 172,736 B state blob      src/s1state.rs
   → importer: port of s1state_load (RVA 0x4DABC0)     src/importer.rs
         descriptor tables runtime-dumped from the DLL (docs/s2-runtime-tables.md)
@@ -46,9 +46,9 @@ input (plain .flp, or zipped loop package → unpacked in memory       src/zip.r
         inner cid-1 (64 B, unchanged), cid-3 = processor record,
         cid-2 = controller record (inserted after cid-3),
         cid-4 = docs/data/serum2_cid4.bin (10,496 B param list)
-        top-level cid-1 A=1, cid-52 = "XESVsfsPerum 2",
-        cid-54 "Serum2", cid-55 …/Serum2.vst3 (directory prefix kept),
-        cid-56 unchanged
+        top-level cid-1 A=1, cid-50 = 8 (VST3 synth), cid-52 = "XESVsfsPerum 2",
+        cid-54 "Serum2", cid-55 …/Serum2.vst3 (VST2 /Plug-Ins/VST/ → /Plug-Ins/VST3/),
+        cid-56 unchanged (VST2-only cid-51/cid-57 omitted)
   → event splice + FLdt u32 length fix                src/flpconv.rs::apply
 ```
 

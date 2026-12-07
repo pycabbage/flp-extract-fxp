@@ -1072,6 +1072,10 @@ fn run_convert(
             ));
             let mut bundles: Vec<Option<flpconv::Serum2Bundle>> = Vec::with_capacity(plans.len());
             for (i, plan) in plans.iter().enumerate() {
+                let ch = display_name(&plan.channel_name);
+                if let Some(err) = &plan.parse_error {
+                    return Err(format!("instance {} on channel '{ch}': {err}", i + 1));
+                }
                 match source.bundle_for(plan, &[]) {
                     Ok(Some(bundle)) => bundles.push(Some(bundle)),
                     Ok(None) => {
@@ -1079,26 +1083,12 @@ fn run_convert(
                             .warnings
                             .pop()
                             .unwrap_or_else(|| "no Serum2 bundle produced".into());
-                        return Err(format!(
-                            "instance {} on channel '{}': {reason}",
-                            i + 1,
-                            if plan.channel_name.is_empty() {
-                                "-"
-                            } else {
-                                &plan.channel_name
-                            }
-                        ));
+                        let dup_prefix = format!("instance on channel '{ch}': ");
+                        let reason = reason.strip_prefix(&dup_prefix).unwrap_or(&reason);
+                        return Err(format!("instance {} on channel '{ch}': {reason}", i + 1));
                     }
                     Err(e) => {
-                        return Err(format!(
-                            "instance {} on channel '{}': {e}",
-                            i + 1,
-                            if plan.channel_name.is_empty() {
-                                "-"
-                            } else {
-                                &plan.channel_name
-                            }
-                        ));
+                        return Err(format!("instance {} on channel '{ch}': {e}", i + 1));
                     }
                 }
             }

@@ -65,6 +65,8 @@ pub struct InstancePlan {
     /// The parsed Serum preset, captured during the same scan walk
     /// (`None` when parsing failed; the failure is reported as a warning).
     pub s1: Option<s1state::S1Preset>,
+    /// Recovery or parse error recorded during planning when `s1` is `None`.
+    pub parse_error: Option<String>,
     /// Position of this instance in `scan_serum_instances`' output — the
     /// row index the web UI's preset table shows for it. `None` when the
     /// core scan would not have produced a row at all (the preset chunk
@@ -134,12 +136,20 @@ impl BundleSource for RealSource {
         plan: &InstancePlan,
         s1_chunk: &[u8],
     ) -> Result<Option<Serum2Bundle>, String> {
-        // Prefer the preset captured during the planning walk; fall back to
-        // parsing `s1_chunk` for plans built without it.
+        // Prefer the preset captured during the planning walk; if planning
+        // already recorded why recovery/parsing failed, surface that real
+        // reason instead of re-parsing a fallback slice (which may be empty).
         let fallback;
         let preset = match &plan.s1 {
             Some(p) => p,
             None => {
+                if let Some(err) = &plan.parse_error {
+                    self.warnings.push(format!(
+                        "instance on channel '{}': {err}",
+                        display_name(&plan.channel_name)
+                    ));
+                    return Ok(None);
+                }
                 fallback = match s1state::parse_preset(s1_chunk) {
                     Ok(p) => p,
                     Err(e) => {
@@ -171,13 +181,19 @@ impl BundleSource for RealSource {
 }
 
 /// Derive the Serum2 plugin filename from the ORIGINAL instance's filename:
-/// keep the directory prefix, replace the basename with `Serum2.vst3`
-/// (doc §6 #4). e.g. `/Library/.../Serum.vst3` -> `/Library/.../Serum2.vst3`,
-/// `C:\VST\Serum_x64.dll` -> `C:\VST\Serum2.vst3`.
+/// keep the directory prefix (mapping macOS `/Plug-Ins/VST/` to
+/// `/Plug-Ins/VST3/` for VST2 inputs), replace the basename with `Serum2.vst3`
+/// (doc §6 #4). e.g. `/Library/.../VST3/Serum.vst3` ->
+/// `/Library/.../VST3/Serum2.vst3`, `/Library/.../VST/Serum.vst` ->
+/// `/Library/.../VST3/Serum2.vst3`, `C:\VST\Serum_x64.dll` ->
+/// `C:\VST\Serum2.vst3`.
 fn serum2_filename(orig: &str) -> String {
     let s = orig.trim();
     match s.rfind(['/', '\\']) {
-        Some(i) => format!("{}Serum2.vst3", &s[..=i]),
+        Some(i) => {
+            let dir = s[..=i].replacen("/Plug-Ins/VST/", "/Plug-Ins/VST3/", 1);
+            format!("{dir}Serum2.vst3")
+        }
         None => "Serum2.vst3".into(),
     }
 }
@@ -405,10 +421,11 @@ pub fn scan_convertible_detailed(buf: &[u8]) -> Result<(Vec<InstancePlan>, Vec<S
                 if !serum::is_serum1_synth(pp.name, pp.filename) || pp.state.is_empty() {
                     continue;
                 }
-                // Single-walk: recover the cid-3 chunk and parse the preset
+                // Single-walk: recover the preset chunk and parse the preset
                 // here so bundling never has to re-inflate the state. A
                 // parse failure yields None + a warning (never aborts).
                 let mut instance_index = None;
+                let mut parse_error = None;
                 let (preset_name, s1) = match serum::serum1_chunk_from_state(pp.state) {
                     Ok(chunk) => {
                         // The core scan emits a table row for every instance
@@ -423,6 +440,7 @@ pub fn scan_convertible_detailed(buf: &[u8]) -> Result<(Vec<InstancePlan>, Vec<S
                                     "instance on channel '{}': {e}",
                                     display_name(&where_)
                                 ));
+                                parse_error = Some(e);
                                 (chunk.meta.preset_name, None)
                             }
                         }
@@ -432,6 +450,7 @@ pub fn scan_convertible_detailed(buf: &[u8]) -> Result<(Vec<InstancePlan>, Vec<S
                             "instance on channel '{}': {e}",
                             display_name(&where_)
                         ));
+                        parse_error = Some(e);
                         (String::new(), None)
                     }
                 };
@@ -445,6 +464,7 @@ pub fn scan_convertible_detailed(buf: &[u8]) -> Result<(Vec<InstancePlan>, Vec<S
                     plugin_filename: String::from_utf8_lossy(pp.filename).into_owned(),
                     preset_name,
                     s1,
+                    parse_error,
                     instance_index,
                 });
             }
@@ -731,8 +751,62 @@ pub fn patch_serum_metadata(
     Ok((out, report))
 }
 
-/// Replace the inner cid-3 chunk of a PluginParams payload with its patched
-/// version; every other record and the record order stay verbatim.
+/// Rewrite the embedded Serum preset chunk inside a top-level `cid 53` state
+/// blob, preserving the surrounding FL Studio wrapper bytes.
+///
+/// Supports both FL's VST3 wrapper (`[prologue][inner records..., cid 3]`)
+/// and FL's VST2 Fruity Wrapper (`[21-byte -9 header][raw chunk]`).
+fn patch_cid53_state(cid53: &[u8], patches: &[fxp::PatchField]) -> Result<Vec<u8>, String> {
+    // 1. FL VST3 wrapper: [u32 prologue][records...] with a 64-byte cid-1
+    //    header record, matching `serum::fl_vst3_wrapper_cid3`.
+    for s in 0..=8usize {
+        if cid53.len() < s {
+            continue;
+        }
+        let Ok(wrecs) = parse_record_seq(cid53, s) else {
+            continue;
+        };
+        let has_cid1 = wrecs
+            .iter()
+            .any(|r| r.cid == 1 && (r.data.end - r.data.start) == 64);
+        if wrecs.len() < 2 || !has_cid1 {
+            continue;
+        }
+        let Some(inner3) = record_data(cid53, &wrecs, 3) else {
+            return Err("missing inner cid 3 record".into());
+        };
+        let new_cid3 = fxp::patch_chunk_fields(inner3, patches)?;
+        let mut w = Vec::with_capacity(s + cid53.len() + new_cid3.len());
+        w.extend_from_slice(&cid53[..s]);
+        for r in &wrecs {
+            let data = if r.cid == 3 {
+                &new_cid3
+            } else {
+                &cid53[r.data.clone()]
+            };
+            push_rec(&mut w, r.cid, data);
+        }
+        return Ok(w);
+    }
+
+    // 2. FL VST2 Fruity Wrapper: [21-byte -9 header][raw chunk]. Keep the
+    //    header verbatim except for the updated u64 LE chunk_len at 0x09..0x11.
+    if let Some(raw_chunk) = serum::fl_vst2_wrapper_chunk(cid53) {
+        let new_chunk = fxp::patch_chunk_fields(raw_chunk, patches)?;
+        let mut w = Vec::with_capacity(serum::FL_VST2_WRAPPER_HDR_LEN + new_chunk.len());
+        w.extend_from_slice(&cid53[..serum::FL_VST2_WRAPPER_HDR_LEN]);
+        w[serum::FL_VST2_WRAPPER_LEN_OFF..serum::FL_VST2_WRAPPER_LEN_OFF + 8]
+            .copy_from_slice(&(new_chunk.len() as u64).to_le_bytes());
+        w.extend_from_slice(&new_chunk);
+        return Ok(w);
+    }
+
+    Err("cid 53 wrapper records do not parse".into())
+}
+
+/// Replace the embedded Serum preset chunk inside a `PluginParams` payload
+/// with its patched version; every other record and the record order stay
+/// verbatim.
 fn patch_event_payload(orig: &[u8], patches: &[fxp::PatchField]) -> Result<Vec<u8>, String> {
     if orig.len() < 4 {
         return Err("PluginParams payload too small".into());
@@ -747,38 +821,12 @@ fn patch_event_payload(orig: &[u8], patches: &[fxp::PatchField]) -> Result<Vec<u
     let Some(cid53) = record_data(orig, &recs, 53) else {
         return Err("missing cid 53 record".into());
     };
-    // The FL VST3 wrapper is [u32 prologue][records...] — find the record
-    // start the same way serum::fl_vst3_wrapper_cid3 does.
-    let mut wstart = None;
-    for s in 0..=8usize {
-        if cid53.len() >= s && parse_record_seq(cid53, s).is_ok() {
-            wstart = Some(s);
-            break;
-        }
-    }
-    let Some(wstart) = wstart else {
-        return Err("cid 53 wrapper records do not parse".into());
-    };
-    let wrecs = parse_record_seq(cid53, wstart)?;
-    let Some(inner3) = record_data(cid53, &wrecs, 3) else {
-        return Err("missing inner cid 3 record".into());
-    };
-    let new_cid3 = fxp::patch_chunk_fields(inner3, patches)?;
-    let mut w = Vec::with_capacity(wstart + cid53.len() + new_cid3.len());
-    w.extend_from_slice(&cid53[..wstart]);
-    for r in &wrecs {
-        let data = if r.cid == 3 {
-            &new_cid3
-        } else {
-            &cid53[r.data.clone()]
-        };
-        push_rec(&mut w, r.cid, data);
-    }
-    let mut p = Vec::with_capacity(orig.len() + new_cid3.len());
+    let new_cid53 = patch_cid53_state(cid53, patches)?;
+    let mut p = Vec::with_capacity(orig.len() + new_cid53.len());
     p.extend_from_slice(&version.to_le_bytes());
     for r in &recs {
         let data = if r.cid == 53 {
-            &w
+            &new_cid53
         } else {
             &orig[r.data.clone()]
         };
@@ -864,7 +912,9 @@ fn push_varint(out: &mut Vec<u8>, mut len: usize) {
 
 /// Build the new Serum2 event-213 payload from the original Serum payload
 /// plus a bundle (doc §6). The original version u32 and records
-/// cid 2/30/32/50 are kept verbatim; cid 1 gets its u32@8 patched 12 -> 1;
+/// cid 2/30/32 are kept verbatim; cid 1 gets its u32@8 patched 12 -> 1;
+/// cid 50 gets its u32@0 set to 8 (VST3 synth — no-op for VST3 inputs,
+/// upgrades VST2 inputs from 4 -> 8; VST2-only cid 51/57 are omitted);
 /// cid 52/54/55 are replaced; cid 56 uses the bundle vendor (falling back to
 /// the original bytes when the bundle omits it); cid 53 is rebuilt LAST.
 fn build_serum2_payload(orig: &[u8], b: &Serum2Bundle) -> Result<Vec<u8>, String> {
@@ -899,6 +949,12 @@ fn build_serum2_payload(orig: &[u8], b: &Serum2Bundle) -> Result<Vec<u8>, String
     let Some(cid50) = record_data(orig, &recs, 50) else {
         return Err("missing cid 50 record".into());
     };
+    if cid50.len() < 4 {
+        return Err(format!(
+            "cid 50 record is {} bytes (expected at least 4)",
+            cid50.len()
+        ));
+    }
     if b.processor_record.is_empty() {
         return Err("Serum2Bundle has an empty processor record".into());
     }
@@ -918,7 +974,12 @@ fn build_serum2_payload(orig: &[u8], b: &Serum2Bundle) -> Result<Vec<u8>, String
     push_rec(&mut p, 2, cid2);
     push_rec(&mut p, 30, cid30);
     push_rec(&mut p, 32, cid32);
-    push_rec(&mut p, 50, cid50);
+
+    // cid 50: FL plugin-type code (u32@0: 4 = VST2 synth, 8 = VST3 synth).
+    // Serum2 is always VST3, so set u32@0 = 8 while preserving the tail bytes.
+    let mut c50 = cid50.to_vec();
+    c50[0..4].copy_from_slice(&8u32.to_le_bytes());
+    push_rec(&mut p, 50, &c50);
 
     // Swapped plugin identity (doc §6 #2-4).
     push_rec(&mut p, 52, &SERUM2_UID);
@@ -1454,10 +1515,19 @@ mod tests {
             "/Library/Audio/Plug-Ins/VST3/Serum2.vst3"
         );
         assert_eq!(
+            serum2_filename("/Library/Audio/Plug-Ins/VST/Serum.vst"),
+            "/Library/Audio/Plug-Ins/VST3/Serum2.vst3"
+        );
+        assert_eq!(
+            serum2_filename("/Users/me/Library/Audio/Plug-Ins/VST/Xfer/Serum.vst"),
+            "/Users/me/Library/Audio/Plug-Ins/VST3/Xfer/Serum2.vst3"
+        );
+        assert_eq!(
             serum2_filename("C:\\VST\\Serum_x64.dll"),
             "C:\\VST\\Serum2.vst3"
         );
         assert_eq!(serum2_filename("Serum.vst3"), "Serum2.vst3");
+        assert_eq!(serum2_filename("Serum.vst"), "Serum2.vst3");
     }
 
     #[test]
@@ -1496,6 +1566,7 @@ mod tests {
             plugin_filename: "/Library/Audio/Plug-Ins/VST3/Serum.vst3".into(),
             preset_name: String::new(),
             s1: None,
+            parse_error: None,
             instance_index: Some(0),
         };
         let mut src = RealSource::embedded();
@@ -1526,6 +1597,7 @@ mod tests {
             plugin_filename: "Serum_x64.dll".into(),
             preset_name: String::new(),
             s1: None,
+            parse_error: None,
             instance_index: Some(0),
         };
         let mut src = RealSource::embedded();
@@ -1744,5 +1816,191 @@ mod tests {
         assert!(rep.patched.is_empty());
         assert_eq!(rep.warnings.len(), 1);
         assert!(rep.warnings[0].contains("Serum FX"));
+    }
+
+    /// Build a realistic FL Studio 21 VST2 Serum event-213 payload:
+    /// `version = 10`, `cid 50 = 4` (VST2 synth), `cid 51 = "XsfX"`,
+    /// `cid 57 = 2400`, optional `cid 52`, and a 21-byte `-9` VST2 wrapper
+    /// in `cid 53`.
+    fn serum1_vst2_payload(filename: &str, include_cid52: bool, chunk: Vec<u8>) -> Vec<u8> {
+        let mut wrapper = Vec::with_capacity(serum::FL_VST2_WRAPPER_HDR_LEN + chunk.len());
+        wrapper.extend_from_slice(&(-9i32).to_le_bytes());
+        wrapper.push(0x0d);
+        wrapper.extend_from_slice(&(-2i32).to_le_bytes());
+        wrapper.extend_from_slice(&(chunk.len() as u64).to_le_bytes());
+        wrapper.extend_from_slice(&0u32.to_le_bytes());
+        wrapper.extend_from_slice(&chunk);
+
+        let mut c50_vst2 = [0u8; 16];
+        c50_vst2[0..4].copy_from_slice(&4u32.to_le_bytes());
+        let cid51 = [0x58, 0x73, 0x66, 0x58]; // 'XfsX' LE
+        let cid57 = 2400u32.to_le_bytes();
+
+        let mut p = Vec::new();
+        p.extend_from_slice(&10u32.to_le_bytes());
+        p.extend_from_slice(&top_rec(1, &CID1_S1));
+        p.extend_from_slice(&top_rec(2, &CID2_S1));
+        p.extend_from_slice(&top_rec(30, &C30));
+        p.extend_from_slice(&top_rec(32, &C32));
+        p.extend_from_slice(&top_rec(50, &c50_vst2));
+        p.extend_from_slice(&top_rec(51, &cid51));
+        p.extend_from_slice(&top_rec(57, &cid57));
+        if include_cid52 {
+            p.extend_from_slice(&top_rec(52, &S1_UID));
+        }
+        p.extend_from_slice(&top_rec(54, b"Serum"));
+        p.extend_from_slice(&top_rec(55, filename.as_bytes()));
+        p.extend_from_slice(&top_rec(56, b"Xfer Records"));
+        p.extend_from_slice(&top_rec(53, &wrapper));
+        p
+    }
+
+    #[test]
+    fn vst2_converts_to_vst3_serum2() {
+        for include_cid52 in [false, true] {
+            let buf = build_flp(&[
+                (EV_NEW_CHANNEL, vec![7, 0]),
+                (EV_TEXT_CHANNEL_NAME, utf16_name("Serum VST2")),
+                (
+                    flp::EV_PLUGIN_PARAMS,
+                    serum1_vst2_payload(
+                        "/Library/Audio/Plug-Ins/VST/Serum.vst",
+                        include_cid52,
+                        s1_cid3(),
+                    ),
+                ),
+            ]);
+
+            let (plans, warnings) = scan_convertible_detailed(&buf).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].preset_name, "TestPreset");
+            assert_eq!(plans[0].instance_index, Some(0));
+            assert!(plans[0].s1.is_some());
+            assert!(plans[0].parse_error.is_none());
+
+            let mut src = RealSource::embedded();
+            let bundle = src.bundle_for(&plans[0], &[]).unwrap().expect("bundle");
+            assert_eq!(bundle.filename, "/Library/Audio/Plug-Ins/VST3/Serum2.vst3");
+
+            let (out, rep) = apply(&buf, &plans, &[Some(bundle)]).unwrap();
+            assert_eq!(rep.converted.len(), 1);
+            assert!(rep.warnings.is_empty());
+
+            // Verify converted PluginParams structure is a genuine VST3 Serum2
+            // slot: ver 10 preserved, cid 50 upgraded 4 -> 8, VST2-only
+            // cid 51/57 dropped, cid 52 = SERUM2_UID, cid 55 = .../VST3/Serum2.vst3,
+            // cid 53 = VST3 [1, 3, 2, 4] wrapper.
+            let evs = flp::parse_events(&out).unwrap();
+            let p = evs[2].data;
+            assert_eq!(u32::from_le_bytes(p[0..4].try_into().unwrap()), 10);
+            let recs = records_of(p, 4);
+            let cids: Vec<u32> = recs.iter().map(|r| r.0).collect();
+            assert_eq!(cids, vec![1, 2, 30, 32, 50, 52, 54, 55, 56, 53]);
+            assert_eq!(recs[4].1, C50);
+            assert_eq!(recs[5].1, S2_UID);
+            assert_eq!(recs[6].1, b"Serum2");
+            assert_eq!(recs[7].1, b"/Library/Audio/Plug-Ins/VST3/Serum2.vst3");
+            assert_eq!(recs[8].1, b"Xfer Records");
+
+            // Re-scanning the converted FLP sees 0 Serum, 1 Serum2 with valid
+            // processor + controller records.
+            let (s1s, stats) = crate::core::scan_serum_instances(&out).unwrap();
+            assert!(s1s.is_empty());
+            assert_eq!(stats.serum2_count, 1);
+            assert!(stats.failed.is_empty());
+            let (s2s, s2_warn) = crate::core::scan_serum2_instances(&out).unwrap();
+            assert!(s2_warn.is_empty());
+            assert_eq!(s2s.len(), 1);
+            assert_eq!(s2s[0].meta.preset_name, "TestPreset");
+        }
+    }
+
+    #[test]
+    fn patch_flp_vst2_updates_chunk_len_and_keeps_other_records() {
+        let buf = build_flp(&[
+            (EV_NEW_CHANNEL, vec![7, 0]),
+            (EV_TEXT_CHANNEL_NAME, utf16_name("Serum VST2")),
+            (
+                flp::EV_PLUGIN_PARAMS,
+                serum1_vst2_payload("/Library/Audio/Plug-Ins/VST/Serum.vst", false, s1_cid3()),
+            ),
+        ]);
+        let (out, rep) = patch_serum_metadata(
+            &buf,
+            &[
+                fxp::PatchField::Name("Patched VST2".into()),
+                fxp::PatchField::Author("New Author".into()),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(rep.patched.len(), 1);
+        assert_eq!(rep.patched[0].old_preset_name, "TestPreset");
+        assert_eq!(rep.patched[0].new_preset_name, "Patched VST2");
+        assert!(rep.warnings.is_empty());
+        assert_eq!(fldt_len(&out), out.len() - 22);
+
+        let old_evs = flp::parse_events(&buf).unwrap();
+        let new_evs = flp::parse_events(&out).unwrap();
+        let po = records_of(old_evs[2].data, 4);
+        let pn = records_of(new_evs[2].data, 4);
+        assert_eq!(
+            po.iter().map(|r| r.0).collect::<Vec<_>>(),
+            pn.iter().map(|r| r.0).collect::<Vec<_>>()
+        );
+        for (o, n) in po.iter().zip(&pn) {
+            if o.0 == 53 {
+                // Header bytes outside chunk_len (0..9 and 17..21) stay identical,
+                // and chunk_len at 9..17 matches the new chunk size exactly.
+                assert_eq!(&o.1[0..9], &n.1[0..9]);
+                assert_eq!(&o.1[17..21], &n.1[17..21]);
+                let new_len = u64::from_le_bytes(n.1[9..17].try_into().unwrap()) as usize;
+                assert_eq!(new_len + serum::FL_VST2_WRAPPER_HDR_LEN, n.1.len());
+            } else {
+                assert_eq!(o.1, n.1, "top record cid {} changed", o.0);
+            }
+        }
+
+        // Re-scanning recovers the patched VST2 preset cleanly.
+        let (insts, stats) = crate::core::scan_serum_instances(&out).unwrap();
+        assert!(stats.failed.is_empty());
+        assert_eq!(insts.len(), 1);
+        assert_eq!(insts[0].chunk.source, serum::SourceKind::FlVst2Wrapper);
+        assert_eq!(insts[0].chunk.meta.preset_name, "Patched VST2");
+        assert_eq!(insts[0].chunk.meta.author, "New Author");
+    }
+
+    #[test]
+    fn broken_chunk_surfaces_real_error_instead_of_empty_fallback() {
+        let buf = build_flp(&[
+            (EV_NEW_CHANNEL, vec![0, 0]),
+            (EV_TEXT_CHANNEL_NAME, utf16_name("Broken")),
+            (
+                flp::EV_PLUGIN_PARAMS,
+                serum1_payload_with("Serum", "/VST/Serum.vst3", b"not a zlib stream".to_vec()),
+            ),
+        ]);
+        let (plans, warnings) = scan_convertible_detailed(&buf).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].s1.is_none());
+        let err = plans[0].parse_error.as_deref().expect("parse_error");
+        assert!(
+            err.contains("chunk does not start with a zlib stream"),
+            "unexpected parse_error: {err}"
+        );
+        assert_eq!(warnings.len(), 1);
+
+        // Even when called with `&[]`, `RealSource::bundle_for` must surface
+        // `plan.parse_error` rather than "chunk too small to contain a zlib stream".
+        let mut src = RealSource::embedded();
+        assert!(src.bundle_for(&plans[0], &[]).unwrap().is_none());
+        assert_eq!(src.warnings.len(), 1);
+        assert!(
+            src.warnings[0].contains("chunk does not start with a zlib stream"),
+            "{}",
+            src.warnings[0]
+        );
+        assert!(!src.warnings[0].contains("chunk too small"));
     }
 }

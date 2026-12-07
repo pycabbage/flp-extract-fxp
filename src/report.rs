@@ -49,8 +49,8 @@ pub struct PresetEntry {
     pub state_bytes: usize,
     /// Total size of the raw chunk payload embedded in the `.fxp`, in bytes.
     pub chunk_bytes: usize,
-    /// How the chunk was recovered (`FlVst3Wrapper`, `RawZlib`,
-    /// `CcnKFxPreset`, `VstWFxPreset`).
+    /// How the chunk was recovered (`FlVst3Wrapper`, `FlVst2Wrapper`,
+    /// `RawZlib`, `CcnKFxPreset`, `VstWFxPreset`).
     pub source: String,
     /// True when an earlier instance had an identical chunk.
     pub duplicate: bool,
@@ -152,7 +152,8 @@ pub struct ExtractEntry {
     pub state_bytes: usize,
     /// Total size of the raw chunk payload embedded in the `.fxp`, in bytes.
     pub chunk_bytes: usize,
-    /// How the chunk was recovered (`FlVst3Wrapper`, `RawZlib`, ...).
+    /// How the chunk was recovered (`FlVst3Wrapper`, `FlVst2Wrapper`,
+    /// `RawZlib`, ...).
     pub source: String,
     /// What happened to this preset (see [`ExtractStatus`]).
     pub status: ExtractStatus,

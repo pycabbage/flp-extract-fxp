@@ -32,6 +32,7 @@ use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
 
 use crate::core::{self, Instance};
+use crate::flp;
 use crate::flpconv::{self, BundleSource};
 use crate::fxp;
 use crate::serum;
@@ -154,8 +155,8 @@ impl WasmPreset {
         self.chunk_bytes
     }
 
-    /// How the chunk was recovered (`FlVst3Wrapper`, `RawZlib`,
-    /// `CcnKFxPreset`, `VstWFxPreset`).
+    /// How the chunk was recovered (`FlVst3Wrapper`, `FlVst2Wrapper`,
+    /// `RawZlib`, `CcnKFxPreset`, `VstWFxPreset`).
     #[wasm_bindgen(getter)]
     pub fn source(&self) -> String {
         self.source.clone()
@@ -585,20 +586,29 @@ fn convert_impl(data: &[u8], rows: Option<&[u32]>) -> Result<ConvertReport, JsVa
         let mut source = flpconv::RealSource::embedded();
         let mut bundles: Vec<Option<flpconv::Serum2Bundle>> = Vec::with_capacity(plans.len());
         for (i, plan) in plans.iter().enumerate() {
+            // Planning already recorded the real recovery/parse error in
+            // `doc_warnings`; leave this instance untouched without trying to
+            // re-parse an empty fallback slice.
+            if plan.parse_error.is_some() {
+                bundles.push(None);
+                continue;
+            }
             // `bundle_for` prefers the preset captured during the planning
-            // walk (`plan.s1`); the raw chunk is re-derived from the payload
-            // only for plans whose parse failed (so the fallback can report
-            // the reason).
+            // walk (`plan.s1`); for plans built without it, recover the state
+            // chunk from the cid-53 record inside `plan.payload`.
             let fallback;
             let s1_chunk: &[u8] = match &plan.s1 {
                 Some(_) => &[],
                 None => {
-                    fallback = serum::serum1_chunk_from_state(&plan.payload)
+                    fallback = flp::parse_plugin_params(&plan.payload)
+                        .ok()
+                        .and_then(|pp| serum::serum1_chunk_from_state(pp.state).ok())
                         .map(|c| c.chunk)
                         .unwrap_or_default();
                     &fallback
                 }
             };
+            let ch = core::display_name(&plan.channel_name);
             match source.bundle_for(plan, s1_chunk) {
                 Ok(Some(bundle)) => bundles.push(Some(bundle)),
                 Ok(None) => {
@@ -606,24 +616,18 @@ fn convert_impl(data: &[u8], rows: Option<&[u32]>) -> Result<ConvertReport, JsVa
                         .warnings
                         .pop()
                         .unwrap_or_else(|| "no Serum2 bundle produced".into());
+                    let dup_prefix = format!("instance on channel '{ch}': ");
+                    let reason = reason.strip_prefix(&dup_prefix).unwrap_or(&reason);
                     warnings.push(tag_doc(
                         doc,
-                        format!(
-                            "instance {} on channel '{}': {reason}",
-                            i + 1,
-                            core::display_name(&plan.channel_name)
-                        ),
+                        format!("instance {} on channel '{ch}': {reason}", i + 1),
                     ));
                     bundles.push(None);
                 }
                 Err(e) => {
                     warnings.push(tag_doc(
                         doc,
-                        format!(
-                            "instance {} on channel '{}': {e}",
-                            i + 1,
-                            core::display_name(&plan.channel_name)
-                        ),
+                        format!("instance {} on channel '{ch}': {e}", i + 1),
                     ));
                     bundles.push(None);
                 }

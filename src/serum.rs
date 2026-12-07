@@ -22,6 +22,10 @@ pub enum SourceKind {
     /// FL Studio VST3 wrapper: `[prologue][chunks..., state = cid 3]`, the
     /// cid-3 payload being the zlib-stream preset chunk.
     FlVst3Wrapper,
+    /// FL Studio Fruity Wrapper VST2 state: 21-byte `-9` header
+    /// (`[i32 -9][u8 flags][i32 -2][u64 chunk_len][u32 program]`) followed
+    /// directly by the zlib-stream preset chunk.
+    FlVst2Wrapper,
     /// A bare zlib-stream chunk stored directly in the state event.
     RawZlib,
     /// A complete `CcnK`/`FPCh` preset embedded in the state.
@@ -182,6 +186,45 @@ fn fl_vst3_wrapper_cid3(state: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// Length in bytes of FL Studio's Fruity Wrapper VST2 state header inside
+/// top-level `cid 53` (`[i32 -9][u8 flags][i32 -2][u64 chunk_len][u32 program]`).
+pub(crate) const FL_VST2_WRAPPER_HDR_LEN: usize = 21;
+/// Offset of the `u64 LE` chunk length inside FL's VST2 wrapper header.
+pub(crate) const FL_VST2_WRAPPER_LEN_OFF: usize = 9;
+
+/// Unwrap FL Studio's Fruity Wrapper VST2 state (`cid 53`) and return the
+/// raw VST2 plugin chunk (`effGetChunk` payload), if the layout matches.
+///
+/// Empirical header layout (see `docs/flp-serum2-conversion.md` §3.5):
+/// - `0x00..0x04`: `i32 LE = -9` (`0xFFFFFFF7`, Fruity Wrapper VST2 marker)
+/// - `0x04`: flags (`0x08` bit set when a binary chunk is stored; clear for
+///   parameter-array-only plugins whose `chunk_len` is 0)
+/// - `0x05..0x09`: `i32 LE = -2` (`0xFFFFFFFE`)
+/// - `0x09..0x11`: `u64 LE` chunk length (equals `state.len() - 21`)
+/// - `0x11..0x15`: `u32 LE` program index
+/// - `0x15..`: raw VST2 chunk (`chunk_len` bytes, no trailing bytes)
+pub(crate) fn fl_vst2_wrapper_chunk(state: &[u8]) -> Option<&[u8]> {
+    if state.len() < FL_VST2_WRAPPER_HDR_LEN {
+        return None;
+    }
+    let marker = i32::from_le_bytes(state[0..4].try_into().unwrap());
+    let flags = state[4];
+    let sentinel = i32::from_le_bytes(state[5..9].try_into().unwrap());
+    if marker != -9 || (flags & 0x08) == 0 || sentinel != -2 {
+        return None;
+    }
+    let chunk_len = u64::from_le_bytes(
+        state[FL_VST2_WRAPPER_LEN_OFF..FL_VST2_WRAPPER_LEN_OFF + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let chunk_len = usize::try_from(chunk_len).ok()?;
+    if chunk_len == 0 || FL_VST2_WRAPPER_HDR_LEN.checked_add(chunk_len) != Some(state.len()) {
+        return None;
+    }
+    Some(&state[FL_VST2_WRAPPER_HDR_LEN..])
+}
+
 /// Walk FL's VST3 wrapper state and return the Serum2 `XferJson` records:
 /// `(processor = inner cid 3, controller = inner cid 2)` — see
 /// `docs/flp-serum2-conversion.md` §3.1/§4. Only accepted when the record
@@ -254,6 +297,8 @@ pub fn serum1_chunk_from_state(state: &[u8]) -> Result<Serum1Chunk, String> {
             return err("cid-3 state is Serum2 XferJson (not Serum)");
         }
         (cid3, SourceKind::FlVst3Wrapper)
+    } else if let Some(chunk) = fl_vst2_wrapper_chunk(state) {
+        (chunk, SourceKind::FlVst2Wrapper)
     } else if state.starts_with(b"VstW") {
         let off = state[..64.min(state.len())]
             .windows(4)
@@ -343,6 +388,66 @@ mod tests {
         assert_eq!(c.source, SourceKind::FlVst3Wrapper);
         assert_eq!(c.chunk, cid3);
         assert_eq!(c.meta.preset_name, "Test");
+    }
+
+    fn fl_vst2_state(flags: u8, program: u32, chunk: &[u8]) -> Vec<u8> {
+        let mut state = Vec::with_capacity(FL_VST2_WRAPPER_HDR_LEN + chunk.len());
+        state.extend_from_slice(&(-9i32).to_le_bytes());
+        state.push(flags);
+        state.extend_from_slice(&(-2i32).to_le_bytes());
+        state.extend_from_slice(&(chunk.len() as u64).to_le_bytes());
+        state.extend_from_slice(&program.to_le_bytes());
+        state.extend_from_slice(chunk);
+        state
+    }
+
+    #[test]
+    fn extracts_from_fl_vst2_wrapper() {
+        let chunk = synthetic_state();
+        for (flags, program) in [(0x0d, 0), (0x0c, 15)] {
+            let state = fl_vst2_state(flags, program, &chunk);
+            let c = serum1_chunk_from_state(&state).unwrap();
+            assert_eq!(c.source, SourceKind::FlVst2Wrapper);
+            assert_eq!(c.chunk, chunk);
+            assert_eq!(c.stream_sizes, vec![SERUM1_STATE_SIZE, 8192]);
+            assert_eq!(c.meta.preset_name, "Test");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_fl_vst2_wrapper_headers() {
+        let chunk = synthetic_state();
+
+        // Parameter-array-only VST2 plugin (chunk flag 0x08 clear, chunk_len = 0,
+        // followed by parameter data).
+        let mut param_only = fl_vst2_state(0x05, 0, &[]);
+        param_only.extend_from_slice(&[0u8; 32]);
+        assert!(fl_vst2_wrapper_chunk(&param_only).is_none());
+        assert!(serum1_chunk_from_state(&param_only).is_err());
+
+        // Chunk flag set, but declared chunk_len is 0.
+        let zero_len = fl_vst2_state(0x0d, 0, &[]);
+        assert!(fl_vst2_wrapper_chunk(&zero_len).is_none());
+
+        // Wrong marker at 0x00.
+        let mut bad_marker = fl_vst2_state(0x0d, 0, &chunk);
+        bad_marker[0..4].copy_from_slice(&(-8i32).to_le_bytes());
+        assert!(fl_vst2_wrapper_chunk(&bad_marker).is_none());
+
+        // Wrong sentinel at 0x05.
+        let mut bad_sentinel = fl_vst2_state(0x0d, 0, &chunk);
+        bad_sentinel[5..9].copy_from_slice(&(-1i32).to_le_bytes());
+        assert!(fl_vst2_wrapper_chunk(&bad_sentinel).is_none());
+
+        // Truncated payload (state shorter than 21 + chunk_len).
+        let mut truncated = fl_vst2_state(0x0d, 0, &chunk);
+        truncated.pop();
+        assert!(fl_vst2_wrapper_chunk(&truncated).is_none());
+
+        // Trailing bytes (state longer than 21 + chunk_len).
+        let mut extra = fl_vst2_state(0x0d, 0, &chunk);
+        extra.push(0);
+        assert!(fl_vst2_wrapper_chunk(&extra).is_none());
     }
 
     #[test]
